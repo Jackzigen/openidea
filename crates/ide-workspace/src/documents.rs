@@ -1568,24 +1568,35 @@ impl Documents {
     /// Re-checks open file buffers, including files outside the watched roots.
     /// Call from a blocking worker; unchanged files only need their metadata.
     pub fn sync_from_disk(&self) {
-        self.sync_open_documents(false);
+        self.sync_open_documents(false, |_| true);
     }
 
     /// Refreshes clean buffers after an IDE operation rewrites files. Such an
     /// operation can preserve both file length and the timestamp's millisecond.
     /// The open document's selected codec is retained.
     pub fn sync_after_disk_change(&self) {
-        self.sync_open_documents(true);
+        self.sync_open_documents(true, |_| true);
     }
 
-    fn sync_open_documents(&self, force_clean: bool) {
+    /// Checks only open files outside watched project roots. Language servers and other
+    /// tools materialize source there without sending the project watcher an event. No
+    /// directory scans are needed; unchanged open files only need their metadata.
+    pub fn sync_unwatched_from_disk(&self, watched_roots: &[PathBuf]) {
+        self.sync_open_documents(false, |path| !watched_roots.iter().any(|root| path.starts_with(root)));
+    }
+
+    fn sync_open_documents(&self, force_clean: bool, include: impl Fn(&Path) -> bool) {
         let slots: Vec<Slot> = self.registry.lock().docs.values().map(|e| e.slot.clone()).collect();
         let paths: Vec<PathBuf> = slots
             .iter()
             .filter_map(|slot| {
                 let st = slot.lock();
-                (!st.closed && st.uri.is_none() && !st.binary && !ide_vfs::is_archive_path(&st.path))
-                    .then(|| st.path.clone())
+                (!st.closed
+                    && st.uri.is_none()
+                    && !st.binary
+                    && !ide_vfs::is_archive_path(&st.path)
+                    && include(&st.path))
+                .then(|| st.path.clone())
             })
             .collect();
         self.reload_from_disk(&paths, force_clean, true);

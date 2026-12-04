@@ -1003,6 +1003,7 @@ impl Host {
         for (key, text, dirty) in &carried {
             let _ = project.documents.restore_untitled_buffer(key, text, *dirty);
         }
+        project.start_unwatched_document_sync(&self.runtime);
         project.lsp.prewarm_java_configuration();
         if let Some(bridge) = &project.kotlin_bridge {
             bridge.start(&self.runtime);
@@ -1380,6 +1381,42 @@ impl Project {
 
     pub fn require_trust(&self) -> IdeResult<()> {
         if self.is_trusted() { Ok(()) } else { Err(IdeError::unavailable(RESTRICTED_MODE)) }
+    }
+
+    /// The project watcher cannot see open files outside its roots (for example, library
+    /// sources written to a language server's cache). Check only those open documents on
+    /// a blocking worker, rather than recursively watching external dependency directories.
+    fn start_unwatched_document_sync(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let project = Arc::downgrade(self);
+        let closed = self.closed.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = closed.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let weak = project.clone();
+                if tokio::task::spawn_blocking(move || {
+                    let Some(project) = weak.upgrade() else { return false };
+                    if project.closed.is_cancelled() {
+                        return false;
+                    }
+                    let mut roots = vec![project.root.clone()];
+                    roots.extend(project.content_watchers.lock().iter().map(|(root, _)| root.clone()));
+                    if let Some(watcher) = &project._scratch_watcher {
+                        roots.push(watcher.root().to_path_buf());
+                    }
+                    project.documents.sync_unwatched_from_disk(&roots);
+                    true
+                })
+                .await
+                .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        });
     }
 
     /// LightEdit: follow external changes to the files of `dir` (its own entries only).
